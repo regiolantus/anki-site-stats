@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 import requests
 from aqt import gui_hooks, mw
@@ -17,6 +18,7 @@ from aqt.utils import tooltip
 
 DAY_MS = 86_400_000
 USER_AGENT = "anki-site-stats/1.0"
+API_PATH = "/api/anki"
 # seconds to wait for the site; shorter on close, where it holds Anki open.
 TIMEOUT = 15
 CLOSE_TIMEOUT = 5
@@ -27,6 +29,17 @@ _dirty = False
 
 def _config() -> dict[str, Any]:
     return mw.addonManager.getConfig(__name__) or {}
+
+
+def _endpoint(value: str) -> str:
+    """The configured URL; a bare site URL gets the route's path, since POST to / is 405."""
+    value = value.strip()
+    if not value:
+        return ""
+    parts = urlsplit(value)
+    if parts.path in ("", "/"):
+        return urlunsplit(parts._replace(path=API_PATH))
+    return value
 
 
 def _payload(days: int) -> dict[str, Any]:
@@ -90,7 +103,7 @@ def push(*, background: bool = True, announce: bool = False) -> None:
     if mw.col is None:
         return
     config = _config()
-    endpoint = str(config.get("endpoint") or "").strip()
+    endpoint = _endpoint(str(config.get("endpoint") or ""))
     token = str(config.get("token") or "").strip()
     if not endpoint or not token:
         if announce:

@@ -1,4 +1,4 @@
-**endpoint**: the site's review route, e.g. `https://example.com/api/anki`.
+**endpoint**: the site's review route, e.g. `https://example.com/api/anki`. A bare site URL (`https://example.com/`) gets `/api/anki` added.
 
 **token**: the same value as the site's `ANKI_TOKEN` secret.
 
