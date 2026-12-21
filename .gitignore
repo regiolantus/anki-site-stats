@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+*.ankiaddon
+site_stats/meta.json

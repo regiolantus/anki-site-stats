@@ -1,4 +1,4 @@
-"""Pushes daily Anki review counts to the personal site's POST /api/anki.
+"""Pushes daily Anki review counts to a web endpoint (POST /api/anki by default).
 
 Pushes after every AnkiWeb sync, on closing the profile if cards were answered
 since the last push, and from Tools > Push reviews to site. Configure the

@@ -3,8 +3,7 @@
 Anki's own modules (aqt) and requests are replaced with stubs, and the review
 log is a real SQLite table, so the add-on's query runs as it does in Anki.
 
-Run from the repository root:  npm run test:addon
-(or: python -m unittest discover -s anki-addon/tests -t anki-addon)
+Run from the repository root:  python -m unittest discover -s tests -t .
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from unittest import mock
 
 DAY_S = 86_400
 DAY_MS = DAY_S * 1000
-# the API refuses pushes with more days than this (src/types/anki.ts).
+# most days the add-on sends in one push (README: server contract).
 MAX_PUSH_DAYS = 800
 
 
