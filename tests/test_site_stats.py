@@ -51,19 +51,53 @@ def _install_stubs() -> types.SimpleNamespace:
 
 
 class Collection:
-    """Just enough of an Anki collection: a revlog table and the scheduler's day cutoff."""
+    """Just enough of an Anki collection: its tables, decks, note types and the scheduler's day cutoff."""
 
     def __init__(self, day_cutoff: int):
         self.conn = sqlite3.connect(":memory:")
-        self.conn.execute("CREATE TABLE revlog (id INTEGER PRIMARY KEY, ease INTEGER, time INTEGER)")
+        self.conn.executescript(
+            """
+            CREATE TABLE revlog (id INTEGER PRIMARY KEY, cid INTEGER, ease INTEGER, time INTEGER, type INTEGER);
+            CREATE TABLE notes (id INTEGER PRIMARY KEY, mid INTEGER, flds TEXT);
+            CREATE TABLE cards (id INTEGER PRIMARY KEY, nid INTEGER, did INTEGER, odid INTEGER,
+                                type INTEGER, ivl INTEGER, lapses INTEGER);
+            """
+        )
+        # deck name -> id, and note type name -> (id, field names).
+        self.deck_ids: dict[str, int] = {}
+        self.notetypes: dict[str, tuple[int, list[str]]] = {}
+        self.decks = types.SimpleNamespace(
+            id_for_name=self.deck_ids.get,
+            deck_and_child_ids=lambda did: [
+                i for n, i in self.deck_ids.items() if i == did or n.startswith(self._deck_name(did) + "::")
+            ],
+        )
+        self.models = types.SimpleNamespace(
+            by_name=lambda name: {"id": self.notetypes[name][0], "name": name} if name in self.notetypes else None,
+            field_names=lambda notetype: self.notetypes[notetype["name"]][1],
+        )
         self.sched = types.SimpleNamespace(day_cutoff=day_cutoff)
         self.db = types.SimpleNamespace(all=lambda sql, *args: self.conn.execute(sql, args).fetchall())
         self._next = 0
 
-    def review(self, at_ms: int, *, ease: int = 3, time_ms: int = 5000) -> None:
+    def _deck_name(self, did: int) -> str:
+        return next(n for n, i in self.deck_ids.items() if i == did)
+
+    def card(self, deck: str, *, fields=("w",), notetype="jlpt", type=2, ivl=1, lapses=0, home: str | None = None) -> int:
+        """A note with one card in `deck`; `home` is its own deck when `deck` is a filtered one. Its card's id."""
+        self._next += 1
+        mid = self.notetypes[notetype][0] if notetype in self.notetypes else 0
+        self.conn.execute("INSERT INTO notes VALUES (?, ?, ?)", (self._next, mid, "\x1f".join((*fields, "", ""))))
+        self.conn.execute(
+            "INSERT INTO cards VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (self._next, self._next, self.deck_ids[deck], self.deck_ids[home] if home else 0, type, ivl, lapses),
+        )
+        return self._next
+
+    def review(self, at_ms: int, *, ease: int = 3, time_ms: int = 5000, type: int = 1, card: int = 0) -> None:
         # revlog ids are epoch ms and unique; nudge duplicates apart.
         self._next += 1
-        self.conn.execute("INSERT INTO revlog VALUES (?, ?, ?)", (at_ms + self._next, ease, time_ms))
+        self.conn.execute("INSERT INTO revlog VALUES (?, ?, ?, ?, ?)", (at_ms + self._next, card, ease, time_ms, type))
 
 
 class Response:
@@ -162,7 +196,7 @@ class PayloadTest(AddonTestCase):
         self.assertEqual(self.addon._payload(3)["days"], [])
 
     def test_null_review_time_counts_zero_seconds(self):
-        self.col.conn.execute("INSERT INTO revlog VALUES (?, 3, NULL)", (self.at(0),))
+        self.col.conn.execute("INSERT INTO revlog VALUES (?, 0, 3, NULL, 1)", (self.at(0),))
         self.assertEqual(self.addon._payload(1)["days"][0]["seconds"], 0)
 
     def test_empty_collection_still_names_the_range(self):
@@ -184,6 +218,163 @@ class PayloadTest(AddonTestCase):
             self.assertIsInstance(d["seconds"], int)
             self.assertGreater(d["reviews"], 0)
             self.assertGreaterEqual(d["seconds"], 0)
+
+
+class StatsTest(AddonTestCase):
+    FIELDS = {"jlpt": ["Expression", "Reading", "Meaning"]}
+
+    def setUp(self):
+        super().setUp()
+        self.col.deck_ids.update({"N3": 1, "Anime": 2, "Anime::K-On": 3, "Private": 4, "Cram": 5})
+        self.col.notetypes.update({"jlpt": (10, ["Expression", "Reading", "Meaning"]), "basic": (11, ["Front", "Back"])})
+
+    def words(self, decks=("N3",), fields=None):
+        return self.addon._stats(list(decks), self.FIELDS if fields is None else fields)["words"]
+
+    def test_totals_cover_the_whole_log(self):
+        self.col.review(self.at(900), time_ms=1500)
+        self.col.review(self.at(900), time_ms=1500)
+        self.col.review(self.at(0), time_ms=4000)
+        self.col.review(self.at(0), ease=0)
+        stats = self.addon._stats([], {})
+        self.assertEqual((stats["reviews"], stats["seconds"], stats["days"]), (3, 7, 2))
+        first = (self.today - timedelta(days=900)).isoformat()
+        self.assertEqual(stats["since"], first)
+        self.assertEqual(stats["busiest"], {"date": first, "reviews": 2})
+
+    def test_an_empty_collection_has_no_dates(self):
+        self.assertEqual(
+            self.addon._stats([], {}),
+            {
+                "reviews": 0,
+                "seconds": 0,
+                "days": 0,
+                "since": None,
+                "busiest": None,
+                "retention": {"reviews": 0, "passed": 0},
+                "decks": [],
+                "words": [],
+                "stuck": [],
+                "newest": [],
+                "kanji": {"chars": "", "levels": ""},
+            },
+        )
+
+    def test_retention_counts_due_reviews_of_the_last_year(self):
+        self.col.review(self.at(0), ease=3)
+        self.col.review(self.at(364), ease=2)
+        self.col.review(self.at(1), ease=1)
+        self.col.review(self.at(1), ease=1, type=0)  # a learning step
+        self.col.review(self.at(365), ease=1)  # too old
+        self.assertEqual(self.addon._stats([], {})["retention"], {"reviews": 3, "passed": 2})
+
+    def test_deck_progress_counts_subdecks(self):
+        self.col.card("Anime", type=0, ivl=0)
+        self.col.card("Anime::K-On", ivl=20)
+        self.col.card("Anime::K-On", ivl=21)
+        self.col.card("N3")
+        self.assertEqual(
+            self.addon._stats(["Anime"], {})["decks"],
+            [{"name": "Anime", "total": 3, "started": 2, "mature": 1, "recent": 0}],
+        )
+
+    def test_a_card_in_a_filtered_deck_counts_for_its_own(self):
+        self.col.card("Cram", home="N3", ivl=30)
+        self.assertEqual(self.addon._stats(["N3"], {})["decks"][0]["mature"], 1)
+
+    def test_only_listed_decks_are_sent_in_config_order(self):
+        self.col.card("Private", fields=("secret",), lapses=9)
+        stats = self.addon._stats(["N3", "gone", "Anime"], self.FIELDS)
+        self.assertEqual([d["name"] for d in stats["decks"]], ["N3", "Anime"])
+        self.assertEqual(stats["words"], [])
+
+    def test_words_are_the_most_forgotten_first(self):
+        self.col.card("N3", fields=("a", "ra", "ma"), lapses=2)
+        self.col.card("N3", fields=("b", "rb", "mb"), lapses=5)
+        self.col.card("N3", fields=("never", "", ""), lapses=0)
+        self.assertEqual(
+            self.words(),
+            [
+                {"word": "b", "reading": "rb", "meaning": "mb", "lapses": 5},
+                {"word": "a", "reading": "ra", "meaning": "ma", "lapses": 2},
+            ],
+        )
+
+    def test_words_stop_at_the_limit(self):
+        for n in range(self.addon.MAX_WORDS + 3):
+            self.col.card("N3", fields=(f"w{n}", "r", "m"), lapses=1)
+        self.assertEqual(len(self.words()), self.addon.MAX_WORDS)
+
+    def test_a_word_in_two_decks_is_sent_once(self):
+        self.col.card("N3", fields=("猫",), lapses=1)
+        self.col.card("Anime", fields=("猫",), lapses=4)
+        self.assertEqual([w["lapses"] for w in self.words(["N3", "Anime"])], [4])
+
+    def test_a_forgotten_word_that_matures_moves_to_stuck(self):
+        self.col.card("N3", fields=("slips",), ivl=20, lapses=3)
+        self.col.card("N3", fields=("holds",), ivl=21, lapses=2)
+        self.col.card("N3", fields=("never forgotten",), ivl=99)
+        stats = self.addon._stats(["N3"], self.FIELDS)
+        self.assertEqual([w["word"] for w in stats["words"]], ["slips"])
+        self.assertEqual([w["word"] for w in stats["stuck"]], ["holds"])
+
+    def test_newest_words_are_the_last_started_first(self):
+        for word, ago in (("old", 40), ("new", 1), ("middle", 9)):
+            self.col.review(self.at(ago), card=self.col.card("N3", fields=(word,)))
+            self.col.review(self.at(0), card=self.col._next - 1)  # a later answer changes nothing
+        self.col.card("N3", fields=("waiting",), type=0, ivl=0)
+        self.assertEqual([w["word"] for w in self.addon._stats(["N3"], self.FIELDS)["newest"]], ["new", "middle", "old"])
+
+    def test_the_pace_counts_cards_started_in_the_last_30_days(self):
+        self.col.review(self.at(29), card=self.col.card("N3"))
+        self.col.review(self.at(3), card=self.col.card("N3"))
+        early = self.col.card("N3")
+        self.col.review(self.at(30), card=early)
+        self.col.review(self.at(1), card=early)
+        self.col.review(self.at(2), card=self.col.card("N3", type=0, ivl=0))  # reset to new
+        self.col.review(self.at(2), card=self.col.card("Anime"))
+        self.assertEqual(self.addon._stats(["N3"], {})["decks"][0]["recent"], 2)
+
+    def test_kanji_come_in_the_order_started_then_the_rest(self):
+        self.col.card("N3", fields=("未知",), type=0, ivl=0)
+        self.col.review(self.at(1), card=self.col.card("N3", fields=("食べ物",), ivl=1))
+        self.col.review(self.at(5), card=self.col.card("N3", fields=("動物",), ivl=90))
+        self.assertEqual(
+            self.addon._stats(["N3"], self.FIELDS)["kanji"],
+            # 物 is known as well as 動物, the better known of its two words.
+            {"chars": "動物食未知", "levels": "44100"},
+        )
+
+    def test_kanji_levels_follow_the_interval(self):
+        for char, ivl in (("一", 6), ("二", 7), ("三", 20), ("四", 21), ("五", 89), ("六", 90)):
+            self.col.review(self.at(1), card=self.col.card("N3", fields=(char,), ivl=ivl))
+        self.assertEqual(self.addon._stats(["N3"], self.FIELDS)["kanji"], {"chars": "一二三四五六", "levels": "122334"})
+
+    def test_kanji_and_lists_come_only_from_listed_decks_and_note_types(self):
+        self.col.review(self.at(1), card=self.col.card("Private", fields=("秘密",), lapses=3, ivl=50))
+        self.col.review(self.at(1), card=self.col.card("N3", notetype="basic", fields=("別",), lapses=3, ivl=50))
+        stats = self.addon._stats(["N3"], self.FIELDS)
+        self.assertEqual((stats["words"], stats["stuck"], stats["newest"]), ([], [], []))
+        self.assertEqual(stats["kanji"], {"chars": "", "levels": ""})
+
+    def test_words_come_only_from_listed_note_types(self):
+        self.col.card("N3", notetype="basic", fields=("front", "back"), lapses=4)
+        self.assertEqual(self.words(), [])
+        self.assertEqual(self.words(fields={}), [])
+        self.assertEqual(self.words(fields={"no such type": ["Front"]}), [])
+
+    def test_a_missing_field_is_sent_empty(self):
+        self.col.card("N3", notetype="basic", fields=("front", "back"), lapses=4)
+        self.assertEqual(
+            self.words(fields={"basic": ["Front", "Nope"]}),
+            [{"word": "front", "reading": "", "meaning": "", "lapses": 4}],
+        )
+
+    def test_fields_are_sent_as_short_plain_text(self):
+        self.col.card("N3", fields=("<b>猫</b>[sound:neko.mp3]", "ねこ&nbsp;", "x" * 500), lapses=1)
+        word = self.words()[0]
+        self.assertEqual((word["word"], word["reading"]), ("猫", "ねこ"))
+        self.assertEqual(len(word["meaning"]), self.addon.MAX_TEXT)
 
 
 class SendTest(AddonTestCase):
@@ -257,6 +448,28 @@ class PushTest(AddonTestCase):
             with mock.patch.object(self.addon, "_payload", wraps=self.addon._payload) as payload:
                 self.addon.push()
             payload.assert_called_once_with(expected)
+
+    def test_sends_the_configured_decks_and_words(self):
+        self.col.deck_ids["N3"] = 1
+        self.col.notetypes["jlpt"] = (10, ["Expression"])
+        self.col.card("N3", fields=("猫",), lapses=1)
+        self.config.update(decks=["N3", "Renamed"], words={"jlpt": ["Expression"]})
+        self.stubs.requests.post.return_value = Response(200, {"stored": 0})
+        self.addon.push(announce=True)
+        self.run_background()
+        stats = self.stubs.requests.post.call_args.kwargs["json"]["stats"]
+        self.assertEqual([d["name"] for d in stats["decks"]], ["N3"])
+        self.assertEqual([w["word"] for w in stats["words"]], ["猫"])
+        self.stubs.utils.tooltip.assert_called_once_with("Site stats: pushed 0 days; no deck named Renamed")
+
+    def test_sends_no_deck_or_word_unless_configured(self):
+        self.col.deck_ids["N3"] = 1
+        self.col.card("N3", lapses=1)
+        self.stubs.requests.post.return_value = Response(200, {"stored": 0})
+        self.addon.push()
+        self.run_background()
+        stats = self.stubs.requests.post.call_args.kwargs["json"]["stats"]
+        self.assertEqual((stats["decks"], stats["words"]), ([], []))
 
     def test_a_failed_push_is_retried_on_close(self):
         self.stubs.requests.post.return_value = Response(500, {"error": "Internal error"}, "Server Error")

@@ -1,5 +1,7 @@
 {
   "endpoint": "",
   "token": "",
-  "days": 400
+  "days": 400,
+  "decks": [],
+  "words": {}
 }
