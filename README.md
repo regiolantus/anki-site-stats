@@ -1,7 +1,9 @@
 # anki-site-stats
 
 An Anki add-on that sends your reviews per day to a web endpoint you choose,
-so a website can show a review heatmap, streak or study-time total.
+so a website can show a review heatmap, streak or study-time total. It can also
+send progress through decks you pick, words from them, and how well you know
+each kanji.
 
 It pushes:
 
@@ -14,6 +16,9 @@ what it stored for that range, so reviews deleted in Anki drop out too.
 
 Days follow Anki's "next day starts at" hour (default 4 am), so the counts
 match Anki's own stats. Manual reschedules are not counted as reviews.
+
+Deck names and card contents are sent only for the decks and note types you list
+in the config. By default none are.
 
 It uses only Anki's bundled Python and `requests`, with no other dependencies.
 
@@ -32,6 +37,8 @@ It uses only Anki's bundled Python and `requests`, with no other dependencies.
 | `endpoint` | `""` | URL to POST to, e.g. `https://example.com/api/anki`. A bare site URL (`https://example.com/`) gets `/api/anki` added. |
 | `token` | `""` | sent as `Authorization: Bearer <token>`; your server checks it. |
 | `days` | `400` | days back each push covers, today included (1–800). |
+| `decks` | `[]` | decks whose progress is sent, by full name, e.g. `["Japanese::N3"]`. Subdecks are counted in. |
+| `words` | `{}` | the word, reading and meaning fields per note type, e.g. `{"jlpt": ["Expression", "Reading", "Meaning"]}`. Words and kanji are sent only from these note types in `decks`. |
 
 Nothing is sent until both `endpoint` and `token` are set.
 
@@ -58,7 +65,20 @@ User-Agent: anki-site-stats/1.0
   "days": [
     { "date": "2026-12-20", "reviews": 214, "seconds": 2875 },
     { "date": "2026-12-21", "reviews": 96, "seconds": 1302 }
-  ]
+  ],
+  "stats": {
+    "reviews": 19818,
+    "seconds": 164350,
+    "days": 66,
+    "since": "2023-06-07",
+    "busiest": { "date": "2023-06-29", "reviews": 1321 },
+    "retention": { "reviews": 1980, "passed": 1618 },
+    "decks": [{ "name": "Japanese::N3", "total": 2139, "started": 1464, "mature": 857, "recent": 210 }],
+    "words": [{ "word": "支給", "reading": "しきゅう", "meaning": "payment", "lapses": 8 }],
+    "stuck": [],
+    "newest": [],
+    "kanji": { "chars": "支給未", "levels": "410" }
+  }
 }
 ```
 
@@ -66,6 +86,22 @@ User-Agent: anki-site-stats/1.0
 - `days`: only days with at least one review, sorted by date, all on or after
   `from`. A day missing from the range had no reviews.
 - `reviews`: answered cards that day; `seconds`: time spent answering them.
+- `stats`: a snapshot that replaces the last one. A server that only wants the
+  days can ignore it.
+  - `reviews`, `seconds`, `days` (days with reviews), `since` (the first one) and
+    `busiest` cover the whole review log. `since` and `busiest` are `null` when it is empty.
+  - `retention`: answers to cards due for review in the last 365 days, and how many
+    were not "Again".
+  - `decks`: the decks in the config, in that order. `started` cards are no longer
+    new; `mature` ones have an interval of 21 days or more; `recent` were first
+    answered in the last 30 days.
+  - `words`: up to 10 words with the most lapses that aren't mature, most first. Fields
+    are plain text of at most 100 characters, and `reading` or `meaning` may be empty.
+  - `stuck`: the same for words that were forgotten and are now mature.
+  - `newest`: the 10 words started last, newest first. `lapses` may be 0.
+  - `kanji`: every kanji in the words, at most 3000: `chars` in the order you started
+    them, then the ones not started, and `levels` with one digit for each. 0 is not
+    started; 1 to 4 are an interval under 7, 21 and 90 days, and 90 or more.
 
 **Response**
 
@@ -78,7 +114,8 @@ User-Agent: anki-site-stats/1.0
 - Compare the token in constant time, and answer 401 if it doesn't match.
 - Replace every stored day from `from` on with the pushed `days`, in one
   transaction, so that deleted reviews disappear.
-- Refuse more than 800 days or an oversized body. A push of 800 days is about 40 KB.
+- Refuse more than 800 days or an oversized body. A push of 800 days is about 40 KB, and the
+  kanji can add 20 KB.
 
 [regiolantus/personal-site](https://github.com/regiolantus/personal-site)
 (`src/pages/api/anki.ts`) is an example: a Cloudflare Worker that stores
