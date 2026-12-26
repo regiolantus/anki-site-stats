@@ -6,4 +6,4 @@
 
 **decks**: decks whose progress is sent (name, cards, cards started, cards mature, cards started in the last 30 days), by full name, e.g. `["Japanese::N3"]`. Subdecks are counted in. Decks not listed here are never named or sent.
 
-**words**: which fields hold the word, its reading and its meaning, per note type, e.g. `{"jlpt": ["Expression", "Reading", "Meaning"]}`. Three lists of 10 words are sent (most forgotten, forgotten but now mature, and newest), and every kanji in your words with how well you know it, only from the decks and note types listed. Leave it `{}` to send no card contents.
+**words**: which fields hold the word, its reading and its meaning, per note type, e.g. `{"jlpt": ["Expression", "Reading", "Meaning"]}`. Three lists of 10 words are sent (most forgotten, forgotten but now mature, and newest), up to 3 words for each day (its new ones, or the ones you missed most when it had none), and every kanji in your words with how well you know it, only from the decks and note types listed. Leave it `{}` to send no card contents.

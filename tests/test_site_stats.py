@@ -165,8 +165,8 @@ class PayloadTest(AddonTestCase):
         self.assertEqual(
             payload["days"],
             [
-                {"date": (self.today - timedelta(days=2)).isoformat(), "reviews": 1, "seconds": 1},
-                {"date": self.today.isoformat(), "reviews": 2, "seconds": 11},
+                {"date": (self.today - timedelta(days=2)).isoformat(), "reviews": 1, "seconds": 1, "remembered": 100},
+                {"date": self.today.isoformat(), "reviews": 2, "seconds": 11, "remembered": 100},
             ],
         )
 
@@ -184,6 +184,18 @@ class PayloadTest(AddonTestCase):
         self.col.review(self.at(0), ease=0)
         self.col.review(self.at(0), ease=1)
         self.assertEqual(self.addon._payload(1)["days"][0]["reviews"], 1)
+
+    def test_remembered_is_the_share_of_due_cards_not_answered_again(self):
+        for ease in (1, 2, 3):
+            self.col.review(self.at(0), ease=ease)
+        self.col.review(self.at(0), ease=1, type=0)  # a learning step
+        self.assertEqual(self.addon._payload(1)["days"][0]["remembered"], 67)
+
+    def test_a_day_with_no_due_cards_goes_by_all_its_answers(self):
+        self.col.review(self.at(0), ease=1, type=0)
+        self.col.review(self.at(0), ease=3, type=0)
+        self.col.review(self.at(0), ease=0, type=4)  # a reschedule is no answer
+        self.assertEqual(self.addon._payload(1)["days"][0]["remembered"], 50)
 
     def test_only_the_requested_days_are_read(self):
         self.col.review(self.at(5))
@@ -377,6 +389,75 @@ class StatsTest(AddonTestCase):
         self.assertEqual(len(word["meaning"]), self.addon.MAX_TEXT)
 
 
+class DayWordsTest(AddonTestCase):
+    FIELDS = {"jlpt": ["Expression", "Reading", "Meaning"]}
+
+    def setUp(self):
+        super().setUp()
+        self.col.deck_ids.update({"N3": 1, "Anime": 2, "Private": 3})
+        self.col.notetypes.update({"jlpt": (10, ["Expression", "Reading", "Meaning"]), "basic": (11, ["Front"])})
+
+    def day(self, ago: int) -> str:
+        return (self.today - timedelta(days=ago)).isoformat()
+
+    def words(self, decks=("N3", "Anime"), fields=None, days=30):
+        return self.addon._day_words(days, list(decks), self.FIELDS if fields is None else fields)
+
+    def add(self, word: str, *answers: tuple[int, int], deck="N3", **kwargs) -> int:
+        """A card for `word`, answered (days ago, ease) times over."""
+        card = self.col.card(deck, fields=(word, "r", f"m-{word}"), **kwargs)
+        for ago, ease in answers:
+            self.col.review(self.at(ago), ease=ease, card=card)
+        return card
+
+    def test_new_words_belong_to_the_day_first_answered(self):
+        self.add("a", (3, 3), (1, 3))
+        self.add("waiting", type=0)
+        self.assertEqual(self.words(), {self.day(3): {"started": {"count": 1, "words": [{"word": "a", "meaning": "m-a"}]}}})
+
+    def test_lists_the_first_few_new_words_and_counts_them_all(self):
+        for n in range(5):
+            self.add(f"w{n}", (2, 3))
+        started = self.words()[self.day(2)]["started"]
+        self.assertEqual(started["count"], 5)
+        self.assertEqual([w["word"] for w in started["words"]], ["w0", "w1", "w2"])
+
+    def test_a_word_met_before_in_another_deck_is_not_new(self):
+        self.add("猫", (40, 3))  # before the window
+        self.add("猫", (2, 3), deck="Anime")
+        self.assertEqual(self.words(), {})
+
+    def test_a_day_without_new_words_has_the_most_missed(self):
+        self.add("once", (40, 3), (1, 1))
+        self.add("twice", (40, 3), (1, 1), (1, 1), (1, 3))
+        self.add("fine", (40, 3), (1, 3))
+        self.assertEqual(
+            self.words(),
+            {self.day(1): {"missed": [
+                {"word": "twice", "meaning": "m-twice", "times": 2},
+                {"word": "once", "meaning": "m-once", "times": 1},
+            ]}},
+        )
+
+    def test_missed_words_stop_at_the_limit(self):
+        for n in range(5):
+            self.add(f"w{n}", (40, 3), (1, 1))
+        self.assertEqual(len(self.words()[self.day(1)]["missed"]), self.addon.MAX_DAY_WORDS)
+
+    def test_a_day_with_new_words_has_no_missed_ones(self):
+        self.add("old", (40, 3), (1, 1))
+        self.add("new", (1, 1))
+        self.assertEqual(list(self.words()[self.day(1)]), ["started"])
+
+    def test_words_come_only_from_listed_decks_and_note_types(self):
+        self.add("secret", (1, 3), deck="Private")
+        self.add("secret too", (40, 3), (2, 1), deck="Private")
+        self.add("other type", (1, 3), notetype="basic")
+        self.assertEqual(self.words(), {})
+        self.assertEqual(self.words(decks=(), fields={}), {})
+        self.assertEqual(self.words(decks=("Private",), fields={}), {})
+
+
 class SendTest(AddonTestCase):
     def test_posts_json_with_bearer_token(self):
         self.stubs.requests.post.return_value = Response(200, {"stored": 3})
@@ -461,6 +542,22 @@ class PushTest(AddonTestCase):
         self.assertEqual([d["name"] for d in stats["decks"]], ["N3"])
         self.assertEqual([w["word"] for w in stats["words"]], ["猫"])
         self.stubs.utils.tooltip.assert_called_once_with("Site stats: pushed 0 days; no deck named Renamed")
+
+    def test_sends_each_days_words_with_its_counts(self):
+        self.col.deck_ids["N3"] = 1
+        self.col.notetypes["jlpt"] = (10, ["Expression"])
+        self.col.review(self.at(0), card=self.col.card("N3", fields=("猫",)))
+        self.config.update(decks=["N3"], words={"jlpt": ["Expression"]})
+        self.stubs.requests.post.return_value = Response(200, {"stored": 1})
+        self.addon.push()
+        self.run_background()
+        self.assertEqual(
+            self.stubs.requests.post.call_args.kwargs["json"]["days"],
+            [{
+                "date": self.today.isoformat(), "reviews": 1, "seconds": 5, "remembered": 100,
+                "started": {"count": 1, "words": [{"word": "猫", "meaning": ""}]},
+            }],
+        )
 
     def test_sends_no_deck_or_word_unless_configured(self):
         self.col.deck_ids["N3"] = 1

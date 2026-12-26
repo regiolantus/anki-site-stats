@@ -32,6 +32,8 @@ RETENTION_DAYS = 365
 PACE_DAYS = 30
 # words sent in each list, and the longest text sent for each of their fields.
 MAX_WORDS = 10
+# words sent for each day.
+MAX_DAY_WORDS = 3
 MAX_TEXT = 100
 # intervals in days that take a started kanji from level 1 to 2, 3 and 4. level 3 is mature.
 KANJI_LEVEL_DAYS = (7, MATURE_DAYS, 90)
@@ -59,7 +61,7 @@ def _endpoint(value: str) -> str:
 
 
 def _payload(days: int) -> dict[str, Any]:
-    """Reviews per Anki day for the last `days` days, today included.
+    """Reviews per Anki day for the last `days` days, today included, and how many were remembered.
 
     Anki days start at the rollover hour (default 4am local), so they are
     counted back from the scheduler's next day cutoff rather than midnight.
@@ -69,7 +71,8 @@ def _payload(days: int) -> dict[str, Any]:
     # ease 0 marks manual reschedules, not reviews. revlog.time is in ms.
     rows = mw.col.db.all(
         """
-        SELECT (? - 1 - id) / ?, count(), sum(time)
+        SELECT (? - 1 - id) / ?, count(), sum(time),
+               sum(type = 1), sum(type = 1 AND ease > 1), sum(ease > 1)
           FROM revlog
          WHERE id >= ? AND id < ? AND ease > 0
          GROUP BY 1
@@ -89,11 +92,86 @@ def _payload(days: int) -> dict[str, Any]:
                     "date": (today - timedelta(days=ago)).isoformat(),
                     "reviews": count,
                     "seconds": round((time_ms or 0) / 1000),
+                    # cards due for review, like the retention in _stats; a day that
+                    # had none goes by all its answers, so every day has a number.
+                    "remembered": round(100 * passed / due) if due else round(100 * right / count),
                 }
-                for ago, count, time_ms in rows
+                for ago, count, time_ms, due, passed, right in rows
             ),
             key=lambda d: d["date"],
         ),
+    }
+
+
+def _day_words(days: int, deck_names: list[str], word_fields: dict[str, list[str]]) -> dict[str, dict[str, Any]]:
+    """Date -> the words to show for that day, for the last `days` days.
+
+    `started` has the words first answered that day; a day without any has `missed`
+    instead, the words answered "Again" most. Days with neither are left out. Words come
+    only from the decks and note types in the config, as in `_stats`.
+    """
+    columns = _word_columns(word_fields)
+    deck_ids = {i for name in deck_names for i in _deck_ids(name)}
+    if not deck_ids or not columns:
+        return {}
+    cutoff_ms = mw.col.sched.day_cutoff * 1000
+    since_ms = cutoff_ms - days * DAY_MS
+    today = date.fromtimestamp(mw.col.sched.day_cutoff - 86_400)
+    in_config = f"{_IN_DECKS.format(_id_list(deck_ids))} AND n.mid IN ({_id_list(columns)})"
+
+    # every start, not just the window's: a word met earlier in another deck isn't new.
+    starts = mw.col.db.all(
+        f"""
+        SELECT (? - 1 - min(r.first)) / ? AS ago, n.mid, n.flds
+          FROM cards c
+          JOIN notes n ON n.id = c.nid
+          JOIN ({_FIRST_ANSWERS}) r ON r.cid = c.id
+         WHERE {in_config} AND c.type != 0 AND r.first < ?
+         GROUP BY n.id
+         ORDER BY min(r.first)
+        """,
+        cutoff_ms,
+        DAY_MS,
+        cutoff_ms,
+    )
+    started: dict[int, list[dict[str, Any]]] = {}
+    seen: set[str] = set()
+    for ago, mid, flds in starts:
+        word, _reading, meaning = _word_texts(flds, columns[mid])
+        if not word or word in seen:
+            continue
+        seen.add(word)
+        if ago < days:
+            started.setdefault(ago, []).append({"word": word, "meaning": meaning})
+
+    slips = mw.col.db.all(
+        f"""
+        SELECT (? - 1 - r.id) / ? AS ago, n.mid, n.flds, count() AS times
+          FROM revlog r
+          JOIN cards c ON c.id = r.cid
+          JOIN notes n ON n.id = c.nid
+         WHERE {in_config} AND r.ease = 1 AND r.id >= ? AND r.id < ?
+         GROUP BY ago, n.id
+         ORDER BY times DESC, min(r.id)
+        """,
+        cutoff_ms,
+        DAY_MS,
+        since_ms,
+        cutoff_ms,
+    )
+    missed: dict[int, dict[str, dict[str, Any]]] = {}
+    for ago, mid, flds, times in slips:
+        word, _reading, meaning = _word_texts(flds, columns[mid])
+        on_day = missed.setdefault(ago, {})
+        if word and ago not in started and len(on_day) < MAX_DAY_WORDS:
+            on_day.setdefault(word, {"word": word, "meaning": meaning, "times": times})
+
+    def day(ago: int) -> str:
+        return (today - timedelta(days=ago)).isoformat()
+
+    return {
+        **{day(ago): {"missed": list(words.values())} for ago, words in missed.items() if words},
+        **{day(ago): {"started": {"count": len(words), "words": words[:MAX_DAY_WORDS]}} for ago, words in started.items()},
     }
 
 
@@ -199,6 +277,14 @@ def _word_columns(word_fields: dict[str, list[str]]) -> dict[int, list[int | Non
     return columns
 
 
+def _word_texts(flds: str, columns: list[int | None]) -> tuple[str, str, str]:
+    """A note's word, reading and meaning as plain text; "" for a field it doesn't have."""
+    values = flds.split("\x1f")
+    texts = [_plain(values[i]) if i is not None else "" for i in columns]
+    word, reading, meaning = (texts + ["", "", ""])[:3]
+    return word, reading, meaning
+
+
 def _vocabulary(deck_ids: set[int], word_fields: dict[str, list[str]]) -> dict[str, Any]:
     """What the decks' notes say about the words in them: three short lists, and every kanji.
 
@@ -228,9 +314,7 @@ def _vocabulary(deck_ids: set[int], word_fields: dict[str, list[str]]) -> dict[s
     )
     notes = []
     for mid, flds, lapses, known, first in rows:
-        values = flds.split("\x1f")
-        texts = [_plain(values[i]) if i is not None else "" for i in columns[mid]]
-        word, reading, meaning = (texts + ["", "", ""])[:3]
+        word, reading, meaning = _word_texts(flds, columns[mid])
         if word:
             sent = {"word": word, "reading": reading, "meaning": meaning, "lapses": lapses}
             notes.append((sent, known, first))
@@ -318,7 +402,11 @@ def push(*, background: bool = True, announce: bool = False) -> None:
 
     deck_names = list(config.get("decks") or [])
     word_fields = dict(config.get("words") or {})
-    payload = _payload(max(1, min(int(config.get("days") or 400), 800)))
+    days = max(1, min(int(config.get("days") or 400), 800))
+    payload = _payload(days)
+    day_words = _day_words(days, deck_names, word_fields)
+    for day in payload["days"]:
+        day.update(day_words.get(day["date"], {}))
     payload["stats"] = _stats(deck_names, word_fields)
     # a renamed deck would otherwise drop off the site without a word.
     missing = [name for name in deck_names if not _deck_ids(name)]

@@ -63,8 +63,10 @@ User-Agent: anki-site-stats/1.0
 {
   "from": "2025-11-17",
   "days": [
-    { "date": "2026-12-20", "reviews": 214, "seconds": 2875 },
-    { "date": "2026-12-21", "reviews": 96, "seconds": 1302 }
+    { "date": "2026-12-20", "reviews": 214, "seconds": 2875, "remembered": 84,
+      "started": { "count": 24, "words": [{ "word": "爆発", "meaning": "explosion" }] } },
+    { "date": "2026-12-21", "reviews": 96, "seconds": 1302, "remembered": 91,
+      "missed": [{ "word": "支給", "meaning": "payment", "times": 4 }] }
   ],
   "stats": {
     "reviews": 19818,
@@ -86,6 +88,12 @@ User-Agent: anki-site-stats/1.0
 - `days`: only days with at least one review, sorted by date, all on or after
   `from`. A day missing from the range had no reviews.
 - `reviews`: answered cards that day; `seconds`: time spent answering them.
+- `remembered`: percent of that day's answers to cards due for review that were not
+  "Again". On a day with none due, percent of all its answers.
+- `started`: the day's new words: `count` of them, and the first 3 in `words`. A word
+  you already met in another listed deck is not new.
+- `missed`: only on a day without new words, up to 3 words answered "Again" that day,
+  most `times` first. Like `started`, it is left out when there is nothing to list.
 - `stats`: a snapshot that replaces the last one. A server that only wants the
   days can ignore it.
   - `reviews`, `seconds`, `days` (days with reviews), `since` (the first one) and
@@ -114,8 +122,8 @@ User-Agent: anki-site-stats/1.0
 - Compare the token in constant time, and answer 401 if it doesn't match.
 - Replace every stored day from `from` on with the pushed `days`, in one
   transaction, so that deleted reviews disappear.
-- Refuse more than 800 days or an oversized body. A push of 800 days is about 40 KB, and the
-  kanji can add 20 KB.
+- Refuse more than 800 days or an oversized body. A push of 800 days is about 60 KB, the
+  days' words can add about 250 KB, and the kanji can add 20 KB.
 
 [regiolantus/personal-site](https://github.com/regiolantus/personal-site)
 (`src/pages/api/anki.ts`) is an example: a Cloudflare Worker that stores
