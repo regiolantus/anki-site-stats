@@ -39,6 +39,10 @@ MAX_TEXT = 100
 KANJI_LEVEL_DAYS = (7, MATURE_DAYS, 90)
 # most kanji sent; japanese has 2136 in everyday use.
 MAX_KANJI = 3000
+# tags that end a line on the card.
+_BREAK = re.compile(r"<br\b[^>]*>|</?(?:div|p|li|ul|ol|hr)\b[^>]*>", re.I)
+# a reading kept in the same field as the meaning, marked as class="reading".
+_READING = re.compile(r'<(\w+)\b[^>]*\bclass="(?:[^"]*\s)?reading(?:\s[^"]*)?"[^>]*>(.*?)</\1>', re.I | re.S)
 _KANJI = re.compile("[\u3400-\u4dbf\u4e00-\u9fff]")
 
 # answered cards since the last push.
@@ -278,11 +282,20 @@ def _word_columns(word_fields: dict[str, list[str]]) -> dict[int, list[int | Non
 
 
 def _word_texts(flds: str, columns: list[int | None]) -> tuple[str, str, str]:
-    """A note's word, reading and meaning as plain text; "" for a field it doesn't have."""
+    """A note's word, reading and meaning as plain text; "" for a field it doesn't have.
+
+    Only the first line of each: cards often carry example sentences or a source below.
+    One field may hold both reading and meaning when the reading is marked class="reading".
+    """
     values = flds.split("\x1f")
-    texts = [_plain(values[i]) if i is not None else "" for i in columns]
-    word, reading, meaning = (texts + ["", "", ""])[:3]
-    return word, reading, meaning
+    word_at, reading_at, meaning_at = (columns + [None, None, None])[:3]
+    word, reading, meaning = (values[i] if i is not None else "" for i in (word_at, reading_at, meaning_at))
+    marked = _READING.search(reading)
+    if marked:
+        reading = _plain(marked[2]).strip("()（） ")
+    else:
+        reading = "" if reading_at == meaning_at else _first_line(reading)
+    return _first_line(word), reading, _first_line(_READING.sub("", meaning))
 
 
 def _vocabulary(deck_ids: set[int], word_fields: dict[str, list[str]]) -> dict[str, Any]:
@@ -369,6 +382,11 @@ def _plain(field: str) -> str:
     """A field's text without html or sound tags, on one line, cut to MAX_TEXT."""
     text = re.sub(r"<[^>]*>|\[sound:[^\]]*\]", " ", field)
     return " ".join(html.unescape(text).split())[:MAX_TEXT]
+
+
+def _first_line(field: str) -> str:
+    """The first line with any text in it, as `_plain` text."""
+    return next((text for text in map(_plain, _BREAK.split(field)) if text), "")
 
 
 def _send(payload: dict[str, Any], endpoint: str, token: str, timeout: float) -> int:

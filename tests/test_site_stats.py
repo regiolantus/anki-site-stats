@@ -389,6 +389,30 @@ class StatsTest(AddonTestCase):
         self.assertEqual(len(word["meaning"]), self.addon.MAX_TEXT)
 
 
+class WordTextsTest(AddonTestCase):
+    def texts(self, *fields, columns=(0, 1, 1)):
+        return self.addon._word_texts("\x1f".join(fields), list(columns))
+
+    def test_reading_and_meaning_can_share_a_field(self):
+        back = '\n<div class="reading">かんねん</div>idea<br><br><span class="meta">episode 8<br>198</span><br>梓 練習しよう'
+        self.assertEqual(self.texts("観念", back), ("観念", "かんねん", "idea"))
+        back = '<div class="reading">(にどね)</div>going back to sleep<br><br>episode 6'
+        self.assertEqual(self.texts("二度寝", back), ("二度寝", "にどね", "going back to sleep"))
+
+    def test_a_shared_field_without_a_marked_reading_is_all_meaning(self):
+        self.assertEqual(self.texts("ショートコント", "skit<br><br>episode 7"), ("ショートコント", "", "skit"))
+
+    def test_only_the_first_line_of_a_word_is_sent(self):
+        front = '<div>特権</div><div style="margin-top:0.6em">若者の<b>特権</b>よ。</div><div class="meta">Episode 19</div>'
+        back = '<div class="reading">とっけん</div><div style="margin-top:0.4em">privilege</div>'
+        self.assertEqual(self.texts(front, back), ("特権", "とっけん", "privilege"))
+
+    def test_separate_fields_and_missing_ones(self):
+        self.assertEqual(self.texts("猫", "ねこ", "cat", columns=(0, 1, 2)), ("猫", "ねこ", "cat"))
+        self.assertEqual(self.texts("猫", "ねこ", columns=(0,)), ("猫", "", ""))
+        self.assertEqual(self.texts("猫", "cat", columns=(0, None, 1)), ("猫", "", "cat"))
+
+
 class DayWordsTest(AddonTestCase):
     FIELDS = {"jlpt": ["Expression", "Reading", "Meaning"]}
 

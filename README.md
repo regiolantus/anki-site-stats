@@ -38,7 +38,7 @@ It uses only Anki's bundled Python and `requests`, with no other dependencies.
 | `token` | `""` | sent as `Authorization: Bearer <token>`; your server checks it. |
 | `days` | `400` | days back each push covers, today included (1–800). |
 | `decks` | `[]` | decks whose progress is sent, by full name, e.g. `["Japanese::N3"]`. Subdecks are counted in. |
-| `words` | `{}` | the word, reading and meaning fields per note type, e.g. `{"jlpt": ["Expression", "Reading", "Meaning"]}`. Words and kanji are sent only from these note types in `decks`. |
+| `words` | `{}` | the word, reading and meaning fields per note type, e.g. `{"jlpt": ["Expression", "Reading", "Meaning"]}`. Words and kanji are sent only from these note types in `decks`, and only the first line of each field. For a field with both reading and meaning, name it twice (`["Front", "Back", "Back"]`) and mark the reading with `class="reading"`. |
 
 Nothing is sent until both `endpoint` and `token` are set.
 
